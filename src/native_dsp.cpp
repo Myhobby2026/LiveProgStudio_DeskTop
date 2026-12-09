@@ -89,14 +89,16 @@ bool runBuild(const fs::path &vcvars, const fs::path &source, const fs::path &dl
               const fs::path &sdk, const fs::path &sourceDirectory,
               const fs::path &batchFile, const fs::path &log, std::string &error)
 {
-  // Use a batch file instead of nesting a long cl.exe command in cmd /c quotes.
-  // This also captures vcvars failures, which were previously swallowed.
+  // Keep the batch file simple and capture the entire child process through
+  // inherited standard handles. Per-command cmd redirections could fail or
+  // truncate diagnostics when the log was briefly held by another process.
   std::string batch = "@echo off\r\nchcp 65001 >nul\r\ncall " + toUtf8(quote(vcvars)) +
-      " > " + toUtf8(quote(log)) + " 2>&1\r\nwhere cl.exe >> " + toUtf8(quote(log)) + " 2>&1\r\n"
-      "if errorlevel 1 exit /b 101\r\ncl.exe /nologo /std:c++17 /EHsc /O2 /LD /MT /I" +
+      "\r\necho [LiveProgStudio] vcvars returned with errorlevel %errorlevel%\r\n"
+      "if errorlevel 1 exit /b 101\r\nwhere.exe cl.exe\r\n"
+      "if errorlevel 1 exit /b 102\r\ncl.exe /nologo /std:c++17 /EHsc /O2 /LD /MT /I" +
       toUtf8(quote(sdk)) + " /I" + toUtf8(quote(sourceDirectory)) + " " +
       toUtf8(quote(source)) + " /link /OUT:" + toUtf8(quote(dll)) +
-      " >> " + toUtf8(quote(log)) + " 2>&1\r\nexit /b %errorlevel%\r\n";
+      "\r\nexit /b %errorlevel%\r\n";
   {
     std::ofstream out(batchFile, std::ios::binary | std::ios::trunc);
     if (!out)
@@ -107,19 +109,50 @@ bool runBuild(const fs::path &vcvars, const fs::path &source, const fs::path &dl
     out.write(batch.data(), static_cast<std::streamsize>(batch.size()));
   }
 
-  std::wstring commandLine = L"cmd.exe /d /c call " + quote(batchFile);
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESHOWWINDOW;
-  si.wShowWindow = SW_HIDE;
-  PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
-                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE logHandle = CreateFileW(log.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (logHandle == INVALID_HANDLE_VALUE)
   {
-    error = "Could not start the MSVC compiler process (Windows error " +
+    error = "Could not create MSVC build log (Windows error " +
             std::to_string(GetLastError()) + ")";
     return false;
   }
+  HANDLE inputHandle = CreateFileW(L"NUL", GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (inputHandle == INVALID_HANDLE_VALUE)
+  {
+    CloseHandle(logHandle);
+    error = "Could not open NUL for the MSVC compiler process (Windows error " +
+            std::to_string(GetLastError()) + ")";
+    return false;
+  }
+
+  std::wstring commandLine = L"cmd.exe /d /c call " + quote(batchFile);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+  si.wShowWindow = SW_HIDE;
+  si.hStdInput = inputHandle;
+  si.hStdOutput = logHandle;
+  si.hStdError = logHandle;
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+  {
+    const DWORD createError = GetLastError();
+    CloseHandle(inputHandle);
+    CloseHandle(logHandle);
+    error = "Could not start the MSVC compiler process (Windows error " +
+            std::to_string(createError) + ")";
+    return false;
+  }
+  CloseHandle(inputHandle);
+  CloseHandle(logHandle);
   const DWORD wait = WaitForSingleObject(pi.hProcess, 120000);
   const bool timedOut = wait == WAIT_TIMEOUT;
   if (timedOut)
