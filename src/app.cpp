@@ -53,6 +53,36 @@ std::wstring widen(const std::string &s)
   return w;
 }
 
+bool copyTextToClipboard(const std::string &text, HWND owner)
+{
+  const std::wstring wide = widen(text);
+  if (!OpenClipboard(owner)) return false;
+  EmptyClipboard();
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (wide.size() + 1) * sizeof(wchar_t));
+  if (!memory)
+  {
+    CloseClipboard();
+    return false;
+  }
+  void *data = GlobalLock(memory);
+  if (!data)
+  {
+    GlobalFree(memory);
+    CloseClipboard();
+    return false;
+  }
+  std::memcpy(data, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
+  GlobalUnlock(memory);
+  if (!SetClipboardData(CF_UNICODETEXT, memory))
+  {
+    GlobalFree(memory);
+    CloseClipboard();
+    return false;
+  }
+  CloseClipboard();
+  return true;
+}
+
 std::filesystem::path sessionFilePath()
 {
   wchar_t localAppData[MAX_PATH] = {};
@@ -1726,6 +1756,30 @@ void App::drawStatusBar()
   if (ImGui::BeginPopup("##log"))
   {
     ImGui::TextUnformatted("Session log");
+    if (ImGui::Button("Copy latest error"))
+    {
+      const auto it = std::find_if(m_log.rbegin(), m_log.rend(),
+                                   [](const auto &entry) { return entry.second; });
+      if (it == m_log.rend())
+        setStatus("No error in the session log", true);
+      else
+        setStatus(copyTextToClipboard(it->first, static_cast<HWND>(m_hwnd))
+                      ? "Latest error copied — paste it into chat"
+                      : "Could not access the Windows clipboard", false);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Copy all log"))
+    {
+      std::string text;
+      for (auto it = m_log.rbegin(); it != m_log.rend(); ++it)
+      {
+        text += it->first;
+        text += "\n\n";
+      }
+      setStatus(copyTextToClipboard(text, static_cast<HWND>(m_hwnd))
+                    ? "Session log copied — paste it into chat"
+                    : "Could not access the Windows clipboard", false);
+    }
     ImGui::Separator();
     for (auto it = m_log.rbegin(); it != m_log.rend(); ++it)
       ImGui::TextColored(it->second ? ImVec4(0.95f, 0.42f, 0.45f, 1) : ImVec4(0.8f, 0.82f, 0.88f, 1),
