@@ -89,6 +89,12 @@ std::string toLower(std::string s)
   return s;
 }
 
+bool isSupportedDspSource(const std::filesystem::path &path)
+{
+  const std::string ext = toLower(path.extension().string());
+  return ext == ".eel" || ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+}
+
 // Stores the tab title inside the script as "//title:" metadata so it survives
 // reloading and shows up in the Liveprog library. An empty title removes it.
 std::string applyTitleMetadata(const std::string &text, const std::string &title)
@@ -315,7 +321,7 @@ bool App::init(void *hwnd)
   }
   else if (!hasLibrary)
   {
-    setStatus("No Liveprog folder found - use File > Open Folder", true);
+    setStatus("No DSP source folder found - use File > Open Folder", true);
   }
   return true;
 }
@@ -399,7 +405,7 @@ bool App::findDefaultScriptFolder(std::filesystem::path &out) const
     std::error_code ec;
     if (!std::filesystem::is_directory(c, ec)) continue;
     for (auto &e : std::filesystem::directory_iterator(c, ec))
-      if (e.path().extension() == ".eel") { out = std::filesystem::weakly_canonical(c, ec); return true; }
+      if (isSupportedDspSource(e.path())) { out = std::filesystem::weakly_canonical(c, ec); return true; }
   }
   return false;
 }
@@ -413,11 +419,12 @@ void App::scanFolder(const std::filesystem::path &dir)
   std::error_code ec;
   for (auto &e : std::filesystem::directory_iterator(dir, ec))
   {
-    if (!e.is_regular_file() || e.path().extension() != ".eel") continue;
+    std::error_code fileError;
+    if (!e.is_regular_file(fileError) || fileError || !isSupportedDspSource(e.path())) continue;
     ScriptEntry entry;
     entry.path = e.path();
     entry.name = e.path().stem().string();
-    readMetadata(e.path(), entry);
+    if (toLower(e.path().extension().string()) == ".eel") readMetadata(e.path(), entry);
     m_scripts.push_back(std::move(entry));
   }
   std::sort(m_scripts.begin(), m_scripts.end(), [](const ScriptEntry &a, const ScriptEntry &b) {
@@ -425,7 +432,7 @@ void App::scanFolder(const std::filesystem::path &dir)
     const std::string bn = b.title.empty() ? b.name : b.title;
     return toLower(an) < toLower(bn);
   });
-  log("Loaded " + std::to_string(m_scripts.size()) + " scripts from " + dir.filename().string());
+  log("Loaded " + std::to_string(m_scripts.size()) + " DSP sources from " + dir.filename().string());
 }
 
 std::string App::readFile(const std::filesystem::path &path)
@@ -880,7 +887,7 @@ void App::openFolderDialog()
 {
   BROWSEINFOW bi = {};
   bi.hwndOwner = static_cast<HWND>(m_hwnd);
-  bi.lpszTitle = L"Choose a folder containing Liveprog .eel scripts";
+  bi.lpszTitle = L"Choose a folder containing DSP source files (.eel, .cpp, .cc, .cxx)";
   bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
   LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
   if (!pidl) return;
@@ -888,7 +895,7 @@ void App::openFolderDialog()
   if (SHGetPathFromIDListW(pidl, path))
   {
     scanFolder(path);
-    if (!m_scripts.empty()) openScript(0);
+    setStatus("Folder loaded — choose an EEL or C++ source from the library list");
   }
   CoTaskMemFree(pidl);
 }
@@ -905,10 +912,10 @@ void App::importScripts()
   OPENFILENAMEW ofn = {};
   ofn.lStructSize = sizeof(ofn);
   ofn.hwndOwner = static_cast<HWND>(m_hwnd);
-  ofn.lpstrFilter = L"EEL2 scripts (*.eel)\0*.eel\0";
+  ofn.lpstrFilter = L"DSP sources (*.eel;*.cpp;*.cc;*.cxx)\0*.eel;*.cpp;*.cc;*.cxx\0All files\0*.*\0";
   ofn.lpstrFile = buffer.data();
   ofn.nMaxFile = static_cast<DWORD>(buffer.size());
-  ofn.lpstrTitle = L"Import scripts into the Liveprog library";
+  ofn.lpstrTitle = L"Import DSP sources into the library";
   ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
   if (!GetOpenFileNameW(&ofn)) return;
 
@@ -1308,7 +1315,7 @@ void App::drawLibrary()
   ImGui::BeginDisabled(m_folder.empty());
   if (ImGui::Button("Import...", ImVec2(halfW, 0))) importScripts();
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("Copy .eel scripts into the library folder");
+    ImGui::SetTooltip("Copy .eel and C++ DSP source files into the library folder");
   ImGui::EndDisabled();
   ImGui::SameLine();
   const bool canExport = m_selected >= 0 || (activeTab() && !activeTab()->path.empty());
@@ -1340,11 +1347,12 @@ void App::drawLibrary()
       openScript(i);
     if (ImGui::IsItemHovered())
     {
+      const std::string fileName = s.path.filename().string();
       if (!s.desc.empty())
-        ImGui::SetTooltip("%s\n%s\n%s.eel\n%zu parameters", s.desc.c_str(), s.tags.c_str(), s.name.c_str(),
+        ImGui::SetTooltip("%s\n%s\n%s\n%zu parameters", s.desc.c_str(), s.tags.c_str(), fileName.c_str(),
                           static_cast<size_t>(s.paramCount));
       else
-        ImGui::SetTooltip("%s.eel", s.name.c_str());
+        ImGui::SetTooltip("%s", fileName.c_str());
     }
     if (!s.tags.empty())
       ImGui::TextDisabled("  %s", s.tags.c_str());
