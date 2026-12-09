@@ -14,11 +14,16 @@ if not exist "%SRC%\scripts\Liveprog" (
   echo [error] "%SRC%\scripts\Liveprog" not found. Rebuild to copy the scripts.
   exit /b 1
 )
+if not exist "%SRC%\lp_dsp_api.h" (
+  echo [error] "%SRC%\lp_dsp_api.h" not found. Rebuild the app to copy the C++ DSP SDK.
+  exit /b 1
+)
 
 taskkill /f /im LiveProgStudio.exe >nul 2>&1
 if not exist "%APP%" mkdir "%APP%" || exit /b 1
 
 copy /y "%SRC%\LiveProgStudio.exe" "%APP%\" >nul || exit /b 1
+copy /y "%SRC%\lp_dsp_api.h" "%APP%\" >nul || exit /b 1
 if not exist "%APP%\scripts" mkdir "%APP%\scripts"
 xcopy /e /i /y /q "%SRC%\scripts" "%APP%\scripts" >nul || exit /b 1
 copy /y "%~dp0uninstall.cmd" "%APP%\uninstall.cmd" >nul

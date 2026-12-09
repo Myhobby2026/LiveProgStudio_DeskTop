@@ -318,7 +318,7 @@ void AudioEngine::renderCapture(float *out, unsigned frames)
   }
 }
 
-void AudioEngine::setChain(std::vector<std::shared_ptr<EelProgram>> chain)
+void AudioEngine::setChain(std::vector<std::shared_ptr<DspProgram>> chain)
 {
   std::lock_guard<std::mutex> lock(m_programMutex);
   m_chain.clear();

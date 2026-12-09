@@ -1,4 +1,4 @@
-// LiveProg Studio: script browser, EEL2 editor and live audio preview.
+// LiveProg Studio: EEL2 and native C++ DSP editors with live audio preview.
 #pragma once
 
 #include <filesystem>
@@ -9,6 +9,7 @@
 #include "TextEditor.h"
 #include "audio.h"
 #include "eel_engine.h"
+#include "native_dsp.h"
 
 struct ImFont;
 
@@ -23,8 +24,11 @@ struct ScriptEntry
 };
 
 // One editable slot in the signal chain: Tab0 -> Tab1 -> Tab2 -> ...
+enum class ScriptLanguage { Eel, Cpp };
+
 struct ScriptTab
 {
+  ScriptLanguage language = ScriptLanguage::Eel;
   std::string title;
   std::unique_ptr<TextEditor> editor;
   std::filesystem::path path;
@@ -32,6 +36,7 @@ struct ScriptTab
   bool dirty = false;
   bool enabled = true; // included in the rendered chain
   std::shared_ptr<EelProgram> program;
+  std::shared_ptr<NativeDspProgram> cppProgram;
   std::string compileError;
   int errorLine = 0;
   double lastEditTime = 0.0;
@@ -55,15 +60,16 @@ private:
   void saveScript(bool saveAs);
   void compileToProgram(bool quiet, const std::string &text);
 
-  std::unique_ptr<TextEditor> createEditor();
+  std::unique_ptr<TextEditor> createEditor(ScriptLanguage language = ScriptLanguage::Eel);
   void addTab(const std::string &title = std::string());
+  void addCppTab();
   void closeTab(int index);
   void moveTab(int index, int delta);
   void beginRename(int index);
   void commitRename(bool cancel);
   ScriptTab *activeTab();
   const ScriptTab *activeTab() const;
-  EelProgram *activeProgram();
+  DspProgram *activeProgram();
   void rebuildChain();
 
   void drawMenuBar();

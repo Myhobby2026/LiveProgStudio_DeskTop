@@ -367,6 +367,34 @@ void EelProgram::setSampleRate(double sr)
   if (m_srate) *m_srate = sr;
 }
 
+bool EelProgram::parameterInfo(size_t index, DspParameterInfo &out) const
+{
+  if (index >= params.size()) return false;
+  const EelParam &p = params[index];
+  out.id = p.name;
+  out.label = p.label;
+  out.defaultValue = p.def;
+  out.min = p.min;
+  out.max = p.max;
+  out.step = p.step;
+  out.isEnum = p.isEnum;
+  out.enumValues = p.enumValues;
+  return true;
+}
+
+double EelProgram::parameterValue(size_t index) const
+{
+  if (index >= params.size() || !params[index].var) return 0.0;
+  return *params[index].var;
+}
+
+void EelProgram::setParameter(size_t index, double value)
+{
+  if (index >= params.size() || !params[index].var) return;
+  *params[index].var = value;
+  notifySliderChange();
+}
+
 void EelProgram::splitSections(const std::string &src,
                                std::vector<EelSection> &sections,
                                std::string &header)

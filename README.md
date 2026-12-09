@@ -25,7 +25,10 @@ semantics as the phone app: `@init` / `@slider` / `@block` / `@sample`, user fun
   separate output device, so every application's audio runs through the DSP.
 - **Device pickers** - independent output and input device selection, refreshed from the
   Audio menu; the app resamples if the two devices run at different rates.
-- **Auto-apply** - recompiles ~0.8 s after you stop typing, preserving your parameter values.
+- **Auto-apply** - EEL recompiles ~0.8 s after you stop typing; native C++ rebuilds after a
+  longer pause (1.5 s) to give the compiler time to finish the edit, preserving parameter values.
+- **Native C++ DSP mode** - write C++ DSP code directly in a tab, build it with MSVC, run it
+  in the same audio chain, and expose automatic sliders from parameter metadata.
 - **Headless probe** - `eelprobe` compiles and renders every script to catch regressions.
 
 ## Build
@@ -44,7 +47,8 @@ into `scripts/Liveprog`, so the folder is found automatically on startup.
 Headless verification:
 
 ```bash
-cmake --build build --config Release --target eelprobe
+cmake --build build --config Release --target eelprobe native_dsp_sdk_test
+ctest --test-dir build -C Release --output-on-failure
 build/Release/eelprobe.exe build/Release/scripts/Liveprog
 ```
 
@@ -97,6 +101,25 @@ The library header has **Import...** and **Export...** buttons.
   first imported script.
 - **Export** copies the selected library script - or the active tab's file - to a location
   you choose, leaving the library copy untouched.
+
+### Native C++ DSP scripts
+
+- **New C++ DSP** in the File menu opens a native C++ source tab with a working stereo-gain
+  example. Save it as `.cpp`; **Build & Run** compiles a DLL using the installed MSVC toolchain
+  and places it in the existing signal chain. C++ parameters use `LP_DSP_PARAMETER(...)`
+  metadata in `lp_dsp_api.h`; the Studio creates matching sliders and applies slider changes
+  safely at audio-block boundaries. Use `Ctrl+Enter` to build, or enable **Auto** for rebuilds
+  after edits. C++ source files can be opened directly with **Open DSP Source...**.
+
+For native C++ mode, install Visual Studio or Build Tools with the **Desktop development with
+C++** workload. The Studio copies `lp_dsp_api.h` beside the executable; include it in your
+source and end a plugin file with `LP_DSP_EXPORT(YourDspClass)`. Implement the class methods
+shown by the **New C++ DSP** template: `parameterCount()`, `parameterInfo(index)`,
+`prepare(sampleRate)`, `setParameter(index, value)`, and `process(io, frames, sampleRate)`.
+Declare each slider in `parameterInfo()` with `LP_DSP_PARAMETER(id, label, default, min, max,
+step)`. Audio callbacks receive interleaved stereo `float` data. Native code runs inside the
+Studio process: a bug or crash in user DSP code can also crash the Studio, so build and test
+carefully.
 
 ### Saved tab names
 
@@ -158,7 +181,10 @@ src/main.cpp        Win32 window + D3D11 swapchain + ImGui bootstrap
 src/app.cpp         UI: library, editor, parameter panel, transport, log
 src/audio.cpp       miniaudio playback device, sources, meters
 src/eel_engine.cpp  EEL2 VM wrapper: section splitting, params, process()
-tools/probe.cpp     headless compile/render test for every script
+src/native_dsp.*     MSVC build/load host and realtime C++ DSP plugin interface
+src/dsp_program.h    Shared EEL/native processor and slider interface
+src/lp_dsp_api.h     Native C++ DSP SDK and parameter metadata macros
+tools/probe.cpp     headless compile/render test for every EEL script
 third_party/wdl     Cockos WDL - EEL2 compiler/VM + x64 code generator
 third_party/imgui   Dear ImGui 1.90.9 (MIT)
 third_party/TextEditor.*  ImGuiColorTextEdit (MIT, patched for ImGui 1.90)
@@ -169,8 +195,9 @@ third_party/miniaudio.h   miniaudio (public domain / MIT-0)
 `NSEEL_CODE_COMPILE_FLAG_COMMONFUNCS` (so `@init` functions are visible to `@sample`),
 registers host variables (`spl0`, `spl1`, `srate`, `samplesblock`, `num_ch`, ...), executes
 `@init`/`@slider`, and runs `@block` once per buffer plus `@sample` per frame. The audio engine
-holds the ordered chain of compiled programs and runs them one after another on the buffer;
-the chain is swapped in under a mutex, so editing never races playback.
+holds an ordered chain of EEL and native C++ processors and runs them in sequence. The chain is
+swapped under a mutex so DLLs are not unloaded while audio is using them; native slider values
+are transferred at block boundaries.
 
 ## Limitations
 

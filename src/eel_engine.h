@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "dsp_program.h"
+
 struct EelParam
 {
   std::string name;               // variable name in the VM
@@ -27,7 +29,7 @@ struct EelSection
 };
 
 // Owns one NSEEL VM compiled from a Liveprog script.
-class EelProgram
+class EelProgram : public DspProgram
 {
 public:
   EelProgram();
@@ -38,8 +40,15 @@ public:
   bool compile(const std::string &source, std::string &error);
   void release();
 
-  // Processes interleaved stereo float frames in place (out[] is also the input).
-  void process(float *out, int frames);
+  // DspProgram interface shared with native C++ processors.
+  bool valid() const override { return m_valid; }
+  void process(float *out, int frames) override;
+  void setSampleRate(double sr) override;
+  size_t parameterCount() const override { return params.size(); }
+  bool parameterInfo(size_t index, DspParameterInfo &out) const override;
+  double parameterValue(size_t index) const override;
+  void setParameter(size_t index, double value) override;
+  bool hasNonFinite() const override { return nonFinite; }
   void notifySliderChange()
   {
     m_sliderPending.store(true);
@@ -47,9 +56,6 @@ public:
     // move has to re-run @init for the change to be audible.
     if (m_initOnParamChange.load()) m_initPending.store(true);
   }
-  void setSampleRate(double sr);
-
-  bool valid() const { return m_valid; }
   bool hasSample() const { return m_sample.handle != nullptr; }
   bool hasBlock() const { return m_block.handle != nullptr; }
 

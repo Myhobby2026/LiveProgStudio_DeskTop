@@ -65,6 +65,7 @@ add_executable(LiveProgStudio WIN32
   src/main.cpp
   src/app.cpp
   src/audio.cpp
+  src/native_dsp.cpp
 )
 target_link_libraries(LiveProgStudio PRIVATE lpengine imgui textedit comdlg32 shell32 ole32)
 target_compile_definitions(LiveProgStudio PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -78,16 +79,30 @@ if(MSVC)
 endif()
 set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT LiveProgStudio)
 
+# ---- Native C++ DSP SDK contract test -------------------------------------
+enable_testing()
+add_executable(native_dsp_sdk_test tests/native_dsp_sdk_test.cpp)
+target_include_directories(native_dsp_sdk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME native_dsp_sdk_test COMMAND native_dsp_sdk_test)
+
 # ---- Headless verification tool -------------------------------------------
 add_executable(eelprobe tools/probe.cpp)
 target_link_libraries(eelprobe PRIVATE lpengine)
 
 # ---- App resources ---------------------------------------------------------
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/../assets/Liveprog
-     DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/scripts)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../assets/Liveprog)
+  file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/../assets/Liveprog
+       DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/scripts)
+else()
+  message(WARNING "Optional ../assets/Liveprog folder not found; building without bundled scripts")
+  file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/scripts)
+endif()
 
 # Keep the app, the copied scripts and the probe next to each other.
 add_custom_command(TARGET LiveProgStudio POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
           ${CMAKE_CURRENT_BINARY_DIR}/scripts
-          $<TARGET_FILE_DIR:LiveProgStudio>/scripts)
+          $<TARGET_FILE_DIR:LiveProgStudio>/scripts
+  COMMAND ${CMAKE_COMMAND} -E copy
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/lp_dsp_api.h
+          $<TARGET_FILE_DIR:LiveProgStudio>/lp_dsp_api.h)

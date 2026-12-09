@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "eel_engine.h"
+#include "dsp_program.h"
 
 class AudioEngine
 {
@@ -29,7 +30,7 @@ public:
   double sampleRate() const { return m_sampleRate; }
 
   // Programs run in order: chain[0] -> chain[1] -> ... (signal chain).
-  void setChain(std::vector<std::shared_ptr<EelProgram>> chain);
+  void setChain(std::vector<std::shared_ptr<DspProgram>> chain);
   void setPlaying(bool playing) { m_playing = playing; }
   bool playing() const { return m_playing; }
 
@@ -89,7 +90,7 @@ private:
   std::atomic<float> m_peakR{0.0f};
 
   std::mutex m_programMutex;
-  std::vector<std::shared_ptr<EelProgram>> m_chain;
+  std::vector<std::shared_ptr<DspProgram>> m_chain;
 
   std::mutex m_fileMutex;
   std::shared_ptr<std::vector<float>> m_fileData; // interleaved stereo

@@ -31,8 +31,12 @@ std::string narrow(const std::wstring &w)
 {
   if (w.empty()) return {};
   int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-  std::string s(static_cast<size_t>(len > 0 ? len - 1 : 0), '\0');
-  if (len > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), len, nullptr, nullptr);
+  std::string s(static_cast<size_t>(len), '\0');
+  if (len > 0)
+  {
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), len, nullptr, nullptr);
+    s.resize(static_cast<size_t>(len - 1)); // omit the terminating NUL
+  }
   return s;
 }
 
@@ -40,8 +44,12 @@ std::wstring widen(const std::string &s)
 {
   if (s.empty()) return {};
   int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-  std::wstring w(static_cast<size_t>(len > 0 ? len - 1 : 0), L'\0');
-  if (len > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), len);
+  std::wstring w(static_cast<size_t>(len), L'\0');
+  if (len > 0)
+  {
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), len);
+    w.resize(static_cast<size_t>(len - 1)); // omit the terminating NUL
+  }
   return w;
 }
 
@@ -411,10 +419,12 @@ void App::readMetadata(const std::filesystem::path &path, ScriptEntry &entry)
   }
 }
 
-std::unique_ptr<TextEditor> App::createEditor()
+std::unique_ptr<TextEditor> App::createEditor(ScriptLanguage language)
 {
   auto editor = std::make_unique<TextEditor>();
-  editor->SetLanguageDefinition(makeEelLanguage());
+  editor->SetLanguageDefinition(language == ScriptLanguage::Cpp
+                                    ? TextEditor::LanguageDefinition::CPlusPlus()
+                                    : makeEelLanguage());
   editor->SetPalette(makeEelPalette());
   editor->SetShowWhitespaces(false);
   editor->SetTabSize(2);
@@ -425,9 +435,57 @@ void App::addTab(const std::string &title)
 {
   ScriptTab tab;
   tab.title = title;
-  tab.editor = createEditor();
+  tab.editor = createEditor(tab.language);
   m_tabs.push_back(std::move(tab));
   m_activeTab = static_cast<int>(m_tabs.size()) - 1;
+}
+
+void App::addCppTab()
+{
+  ScriptTab tab;
+  tab.language = ScriptLanguage::Cpp;
+  tab.title = "C++ DSP";
+  tab.editor = createEditor(ScriptLanguage::Cpp);
+  tab.editor->SetText(R"cpp(#include "lp_dsp_api.h"
+#include <cstddef>
+
+class GainDsp
+{
+public:
+  static std::size_t parameterCount() { return 1; }
+  static LpDspParameterInfo parameterInfo(std::size_t index)
+  {
+    static const LpDspParameterInfo params[] = {
+      LP_DSP_PARAMETER(gain, "Gain", 0.5f, 0.0f, 1.0f, 0.01f),
+    };
+    return params[index];
+  }
+
+  void prepare(double /*sampleRate*/) {}
+  void setParameter(std::size_t index, float value)
+  {
+    if (index == 0) gain = value;
+  }
+  void process(float *io, int frames, double /*sampleRate*/)
+  {
+    for (int i = 0; i < frames; ++i)
+    {
+      io[i * 2] *= gain;
+      io[i * 2 + 1] *= gain;
+    }
+  }
+
+private:
+  float gain = 0.5f;
+};
+
+LP_DSP_EXPORT(GainDsp)
+)cpp");
+  tab.dirty = true;
+  tab.lastEditTime = ImGui::GetTime();
+  m_tabs.push_back(std::move(tab));
+  m_activeTab = static_cast<int>(m_tabs.size()) - 1;
+  compileToProgram(true, activeTab()->editor->GetText());
 }
 
 void App::closeTab(int index)
@@ -499,17 +557,25 @@ const ScriptTab *App::activeTab() const
   return &m_tabs[m_activeTab];
 }
 
-EelProgram *App::activeProgram()
+DspProgram *App::activeProgram()
 {
   ScriptTab *tab = activeTab();
-  return tab ? tab->program.get() : nullptr;
+  if (!tab) return nullptr;
+  return tab->language == ScriptLanguage::Cpp ? static_cast<DspProgram *>(tab->cppProgram.get())
+                                               : static_cast<DspProgram *>(tab->program.get());
 }
 
 void App::rebuildChain()
 {
-  std::vector<std::shared_ptr<EelProgram>> chain;
+  std::vector<std::shared_ptr<DspProgram>> chain;
   for (auto &tab : m_tabs)
-    if (tab.enabled && tab.program && tab.program->valid()) chain.push_back(tab.program);
+  {
+    if (!tab.enabled) continue;
+    if (tab.language == ScriptLanguage::Cpp && tab.cppProgram && tab.cppProgram->valid())
+      chain.push_back(tab.cppProgram);
+    else if (tab.language == ScriptLanguage::Eel && tab.program && tab.program->valid())
+      chain.push_back(tab.program);
+  }
   m_audio.setChain(std::move(chain));
 }
 
@@ -522,7 +588,8 @@ void App::openScript(int index)
   // Each library script opens in its own tab so it can be appended to the
   // signal chain. The active tab is reused only while it is still empty.
   ScriptTab *tab = activeTab();
-  const bool activeIsEmpty = tab && tab->path.empty() && !tab->program && tab->editor->GetText().empty();
+  const bool activeIsEmpty = tab && tab->path.empty() && !tab->program && !tab->cppProgram &&
+                             tab->editor->GetText().empty();
   if (!activeIsEmpty)
   {
     addTab(entry.title.empty() ? entry.name : entry.title);
@@ -530,6 +597,10 @@ void App::openScript(int index)
   }
   if (!tab) return;
 
+  const std::string extension = toLower(entry.path.extension().string());
+  tab->language = (extension == ".cpp" || extension == ".cc" || extension == ".cxx")
+                      ? ScriptLanguage::Cpp : ScriptLanguage::Eel;
+  tab->editor = createEditor(tab->language);
   tab->title = entry.title;
   tab->path = entry.path;
   tab->loadedText = readFile(entry.path);
@@ -540,6 +611,7 @@ void App::openScript(int index)
   tab->errorLine = 0;
   // Do not keep the previous script audible if this one fails to compile.
   tab->program.reset();
+  tab->cppProgram.reset();
   applyScript(true);
   rebuildChain();
 
@@ -559,6 +631,82 @@ void App::compileToProgram(bool quiet, const std::string &text)
   ScriptTab *tab = activeTab();
   if (!tab) return;
   const auto started = std::chrono::steady_clock::now();
+  // One build attempt per edit pause; failures must not trigger a build every frame.
+  tab->dirty = false;
+
+  if (tab->language == ScriptLanguage::Cpp)
+  {
+    std::vector<std::pair<std::string, double>> oldValues;
+    if (tab->cppProgram)
+    {
+      for (size_t i = 0; i < tab->cppProgram->parameterCount(); ++i)
+      {
+        DspParameterInfo info;
+        if (tab->cppProgram->parameterInfo(i, info))
+          oldValues.emplace_back(info.id, tab->cppProgram->parameterValue(i));
+      }
+    }
+
+    wchar_t exePath[MAX_PATH] = {};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (exeLen == 0 || exeLen >= MAX_PATH)
+    {
+      tab->compileError = "Could not locate the Studio executable directory for the C++ SDK header.";
+      tab->errorLine = 0;
+      setStatus(tab->compileError, true);
+      log(tab->compileError, true);
+      return;
+    }
+    std::string error;
+    auto program = NativeDspProgram::buildAndLoad(
+        text, std::filesystem::path(exePath).parent_path(),
+        tab->path.empty() ? std::filesystem::path(exePath).parent_path()
+                          : tab->path.parent_path(),
+        m_audio.sampleRate(), error);
+    if (!program)
+    {
+      tab->compileError = error;
+      tab->errorLine = 0;
+      const std::string marker = "NativeDspSource.cpp(";
+      const size_t lineAt = error.find(marker);
+      if (lineAt != std::string::npos)
+      {
+        const size_t digits = lineAt + marker.size();
+        tab->errorLine = std::atoi(error.c_str() + digits);
+        if (tab->errorLine > 0)
+        {
+          TextEditor::ErrorMarkers markers;
+          markers[tab->errorLine] = error;
+          tab->editor->SetErrorMarkers(markers);
+        }
+      }
+      else tab->editor->SetErrorMarkers({});
+      setStatus(error, true);
+      log(error, true);
+      return;
+    }
+    for (size_t i = 0; i < program->parameterCount(); ++i)
+    {
+      DspParameterInfo info;
+      if (!program->parameterInfo(i, info)) continue;
+      for (const auto &old : oldValues)
+        if (old.first == info.id) { program->setParameter(i, old.second); break; }
+    }
+    tab->program.reset();
+    tab->cppProgram = program;
+    tab->editor->SetErrorMarkers({});
+    tab->compileError.clear();
+    tab->errorLine = 0;
+    tab->dirty = false;
+    rebuildChain();
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "T%d C++ DSP built in %.1f ms - %zu parameters",
+                  m_activeTab, ms, program->parameterCount());
+    if (!quiet) { setStatus(buf); log(buf); }
+    return;
+  }
 
   // Preserve user-edited parameter values across recompiles.
   std::vector<std::pair<std::string, double>> oldValues;
@@ -623,17 +771,19 @@ void App::saveScript(bool saveAs)
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = static_cast<HWND>(m_hwnd);
-    ofn.lpstrFilter = L"EEL2 scripts (*.eel)\0*.eel\0All files\0*.*\0";
+    ofn.lpstrFilter = tab->language == ScriptLanguage::Cpp
+                          ? L"C++ source (*.cpp)\0*.cpp\0All files\0*.*\0"
+                          : L"EEL2 scripts (*.eel)\0*.eel\0All files\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"eel";
+    ofn.lpstrDefExt = tab->language == ScriptLanguage::Cpp ? L"cpp" : L"eel";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (!GetSaveFileNameW(&ofn)) return;
     path = file;
   }
   // The tab title travels with the script, so the library shows the same name.
   const std::string text = tab->editor->GetText();
-  const std::string saved = applyTitleMetadata(text, tab->title);
+  const std::string saved = tab->language == ScriptLanguage::Cpp ? text : applyTitleMetadata(text, tab->title);
   if (!writeFile(path, saved))
   {
     setStatus("Could not write " + path.string(), true);
@@ -654,7 +804,7 @@ void App::openFileDialog()
   OPENFILENAMEW ofn = {};
   ofn.lStructSize = sizeof(ofn);
   ofn.hwndOwner = static_cast<HWND>(m_hwnd);
-  ofn.lpstrFilter = L"EEL2 scripts (*.eel)\0*.eel\0All files\0*.*\0";
+  ofn.lpstrFilter = L"DSP sources (*.eel;*.cpp;*.cc;*.cxx)\0*.eel;*.cpp;*.cc;*.cxx\0All files\0*.*\0";
   ofn.lpstrFile = file;
   ofn.nMaxFile = MAX_PATH;
   ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -777,15 +927,17 @@ void App::exportScript()
   }
 
   wchar_t file[MAX_PATH] = {0};
-  std::swprintf(file, MAX_PATH, L"%s", src.filename().wstring().c_str());
+  std::swprintf(file, MAX_PATH, L"%ls", src.filename().wstring().c_str());
   OPENFILENAMEW ofn = {};
   ofn.lStructSize = sizeof(ofn);
   ofn.hwndOwner = static_cast<HWND>(m_hwnd);
-  ofn.lpstrFilter = L"EEL2 scripts (*.eel)\0*.eel\0All files\0*.*\0";
+  const bool cppSource = toLower(src.extension().string()) == ".cpp";
+  ofn.lpstrFilter = cppSource ? L"C++ source (*.cpp)\0*.cpp\0All files\0*.*\0"
+                              : L"EEL2 scripts (*.eel)\0*.eel\0All files\0*.*\0";
   ofn.lpstrFile = file;
   ofn.nMaxFile = MAX_PATH;
-  ofn.lpstrDefExt = L"eel";
-  ofn.lpstrTitle = L"Export script from the Liveprog library";
+  ofn.lpstrDefExt = cppSource ? L"cpp" : L"eel";
+  ofn.lpstrTitle = cppSource ? L"Export C++ DSP source" : L"Export script from the Liveprog library";
   ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
   if (!GetSaveFileNameW(&ofn)) return;
 
@@ -1014,7 +1166,8 @@ void App::drawMenuBar()
   if (!ImGui::BeginMainMenuBar()) return;
   if (ImGui::BeginMenu("File"))
   {
-    if (ImGui::MenuItem("Open Script...", "Ctrl+O")) openFileDialog();
+    if (ImGui::MenuItem("Open DSP Source...", "Ctrl+O")) openFileDialog();
+    if (ImGui::MenuItem("New C++ DSP")) addCppTab();
     if (ImGui::MenuItem("Open Folder...")) openFolderDialog();
     ImGui::Separator();
     if (ImGui::MenuItem("Save", "Ctrl+S", false, activeTab() && !activeTab()->path.empty())) saveScript(false);
@@ -1031,7 +1184,9 @@ void App::drawMenuBar()
     if (ImGui::MenuItem("Rename tab...", "F2")) beginRename(m_activeTab);
     if (ImGui::MenuItem("Close tab", "Ctrl+W")) closeTab(m_activeTab);
     ImGui::Separator();
-    if (ImGui::MenuItem("Apply changes", "Ctrl+Enter")) applyScript(false);
+    const ScriptTab *tab = activeTab();
+    const char *applyLabel = tab && tab->language == ScriptLanguage::Cpp ? "Build & Run" : "Apply changes";
+    if (ImGui::MenuItem(applyLabel, "Ctrl+Enter")) applyScript(false);
     if (ImGui::MenuItem("Revert to saved"))
     {
       if (ScriptTab *tab = activeTab())
@@ -1076,7 +1231,7 @@ void App::drawMenuBar()
     ImGui::EndMenu();
   }
 
-  EelProgram *program = activeProgram();
+  DspProgram *program = activeProgram();
   const char *state = program ? (m_audio.bypass() ? "BYPASSED" : "LIVE") : "NOT COMPILED";
   const ImVec2 textSize = ImGui::CalcTextSize(state);
   ImGui::SameLine(ImGui::GetWindowWidth() - textSize.x - 16 * m_uiScale);
@@ -1208,7 +1363,7 @@ void App::drawTabBar()
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("T%d: %s\n%s\n%s\nDouble-click to rename", i, tabDisplayName(tab, i).c_str(),
                           tab.path.empty() ? "no file loaded" : tab.path.filename().string().c_str(),
-                          tab.program ? "compiled" : "not compiled");
+                          (tab.program || tab.cppProgram) ? "compiled" : "not compiled");
     }
 
     if (ImGui::BeginPopupContextItem("##tabctx"))
@@ -1247,8 +1402,10 @@ void App::drawEditor()
 
   ImGui::Separator();
 
-  if (ImGui::Button("Apply"))
+  if (ImGui::Button(tab->language == ScriptLanguage::Cpp ? "Build & Run" : "Apply"))
     applyScript(false);
+  ImGui::SameLine();
+  ImGui::TextDisabled("%s", tab->language == ScriptLanguage::Cpp ? "Native C++ DSP" : "EEL/JSFX");
   ImGui::SameLine();
   if (ImGui::Button("Revert"))
   {
@@ -1292,14 +1449,15 @@ void App::drawEditor()
     tab->lastEditTime = ImGui::GetTime();
   }
 
-  if (m_autoApply && tab->dirty && (ImGui::GetTime() - tab->lastEditTime) > 0.8)
+  const double compileDebounce = tab->language == ScriptLanguage::Cpp ? 1.5 : 0.8;
+  if (m_autoApply && tab->dirty && (ImGui::GetTime() - tab->lastEditTime) > compileDebounce)
     applyScript(true);
 }
 
 void App::drawSidebar()
 {
   ScriptTab *tab = activeTab();
-  EelProgram *program = activeProgram();
+  DspProgram *program = activeProgram();
 
   ImGui::PushFont(m_fontBold);
   ImGui::TextUnformatted(tab ? tabDisplayName(*tab, m_activeTab).c_str() : "No tab");
@@ -1341,24 +1499,24 @@ void App::drawSidebar()
   ImGui::SeparatorText("Parameters");
   if (!program)
   {
-    ImGui::TextDisabled("Compile a script to see its parameters.");
+    ImGui::TextDisabled("Build/apply this DSP to see its parameters.");
   }
-  else if (program->params.empty())
+  else if (program->parameterCount() == 0)
   {
-    ImGui::TextDisabled("This script exposes no parameters.");
+    ImGui::TextDisabled("This DSP exposes no parameters.");
   }
   else
   {
     ImGui::BeginChild("##params", ImVec2(0, ImGui::GetContentRegionAvail().y * 0.55f), ImGuiChildFlags_None);
-    for (auto &p : program->params)
+    for (size_t index = 0; index < program->parameterCount(); ++index)
     {
-      if (!p.var) continue;
-      ImGui::PushID(p.name.c_str());
+      DspParameterInfo p;
+      if (!program->parameterInfo(index, p)) continue;
+      ImGui::PushID(p.id.c_str());
       ImGui::TextUnformatted(p.label.c_str());
-      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s  [%.6g .. %.6g]", p.name.c_str(), p.min, p.max);
-
+      if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s  [%.6g .. %.6g]", p.id.c_str(), p.min, p.max);
       ImGui::SetNextItemWidth(-1);
-      double v = *p.var;
+      double v = program->parameterValue(index);
       bool changed = false;
       if (p.isEnum && !p.enumValues.empty())
       {
@@ -1372,38 +1530,26 @@ void App::drawSidebar()
           {
             const std::string item = std::to_string(static_cast<long long>(p.enumValues[i]));
             if (ImGui::Selectable(item.c_str(), static_cast<int>(i) == current))
-            {
-              v = p.enumValues[i];
-              changed = true;
-            }
+            { v = p.enumValues[i]; changed = true; }
           }
           ImGui::EndCombo();
         }
       }
       else if (p.min == 0.0 && p.max == 1.0 && p.step == 1.0)
       {
-        bool b = v > 0.5;
-        if (ImGui::Checkbox("##check", &b))
-        {
-          v = b ? 1.0 : 0.0;
-          changed = true;
-        }
+        bool checked = v > 0.5;
+        if (ImGui::Checkbox("##check", &checked))
+        { v = checked ? 1.0 : 0.0; changed = true; }
       }
       else
       {
         float fv = static_cast<float>(v);
         const char *fmt = (p.step >= 1.0) ? "%.0f" : (p.step >= 0.1 ? "%.2f" : "%.3f");
-        if (ImGui::SliderFloat("##slider", &fv, static_cast<float>(p.min), static_cast<float>(p.max), fmt))
-        {
-          v = static_cast<double>(fv);
-          changed = true;
-        }
+        if (ImGui::SliderFloat("##slider", &fv, static_cast<float>(p.min),
+                               static_cast<float>(p.max), fmt))
+        { v = fv; changed = true; }
       }
-      if (changed)
-      {
-        *p.var = v;
-        program->notifySliderChange();
-      }
+      if (changed) program->setParameter(index, v);
       ImGui::Spacing();
       ImGui::PopID();
     }
@@ -1498,7 +1644,7 @@ void App::drawSidebar()
   ImGui::ProgressBar(std::fmax(0.0f, (dbR + 60.0f) / 60.0f), ImVec2(-1, 14 * m_uiScale), overlay);
   ImGui::PopStyleColor();
 
-  if (program && program->nonFinite)
+  if (program && program->hasNonFinite())
   {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.55f, 0.3f, 1.0f));
     ImGui::TextWrapped("Output produced NaN/Inf and was muted.");
@@ -1525,12 +1671,13 @@ void App::drawStatusBar()
 
   int chainLen = 0;
   for (const auto &tab : m_tabs)
-    if (tab.enabled && tab.program && tab.program->valid()) ++chainLen;
+    if (tab.enabled && ((tab.language == ScriptLanguage::Cpp && tab.cppProgram && tab.cppProgram->valid()) ||
+                        (tab.language == ScriptLanguage::Eel && tab.program && tab.program->valid()))) ++chainLen;
 
   char right[160];
   std::snprintf(right, sizeof(right), "chain %d of %zu tabs  |  %d Hz  |  T%d: %zu params", chainLen,
                 m_tabs.size(), static_cast<int>(m_audio.sampleRate()), m_activeTab + 1,
-                activeProgram() ? activeProgram()->params.size() : 0);
+                activeProgram() ? activeProgram()->parameterCount() : 0);
   const float w = ImGui::CalcTextSize(right).x;
   ImGui::SameLine(ImGui::GetWindowWidth() - w - 12 * m_uiScale);
   ImGui::TextDisabled("%s", right);
