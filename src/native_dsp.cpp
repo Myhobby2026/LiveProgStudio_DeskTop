@@ -92,7 +92,7 @@ bool runBuild(const fs::path &vcvars, const fs::path &source, const fs::path &dl
   // Use a batch file instead of nesting a long cl.exe command in cmd /c quotes.
   // This also captures vcvars failures, which were previously swallowed.
   std::string batch = "@echo off\r\nchcp 65001 >nul\r\ncall " + toUtf8(quote(vcvars)) +
-      " > " + toUtf8(quote(log)) + " 2>&1\r\n"
+      " > " + toUtf8(quote(log)) + " 2>&1\r\nwhere cl.exe >> " + toUtf8(quote(log)) + " 2>&1\r\n"
       "if errorlevel 1 exit /b 101\r\ncl.exe /nologo /std:c++17 /EHsc /O2 /LD /MT /I" +
       toUtf8(quote(sdk)) + " /I" + toUtf8(quote(sourceDirectory)) + " " +
       toUtf8(quote(source)) + " /link /OUT:" + toUtf8(quote(dll)) +
