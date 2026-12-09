@@ -53,6 +53,36 @@ std::wstring widen(const std::string &s)
   return w;
 }
 
+std::filesystem::path sessionFilePath()
+{
+  wchar_t localAppData[MAX_PATH] = {};
+  const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+  if (!n || n >= MAX_PATH) return {};
+  return std::filesystem::path(localAppData) / L"LiveProgStudio" / L"last_project.txt";
+}
+
+std::filesystem::path loadLastProject()
+{
+  const auto file = sessionFilePath();
+  if (file.empty()) return {};
+  std::ifstream in(file, std::ios::binary);
+  std::string path;
+  std::getline(in, path);
+  if (!path.empty() && path.back() == '\r') path.pop_back();
+  return path.empty() ? std::filesystem::path{} : std::filesystem::path(widen(path));
+}
+
+void saveLastProject(const std::filesystem::path &project)
+{
+  const auto file = sessionFilePath();
+  if (file.empty() || project.empty()) return;
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  if (ec) return;
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  if (out) out << narrow(project.wstring());
+}
+
 std::string toLower(std::string s)
 {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -256,12 +286,34 @@ bool App::init(void *hwnd)
   refreshDevices();
 
   std::filesystem::path folder;
-  if (findDefaultScriptFolder(folder))
+  const bool hasLibrary = findDefaultScriptFolder(folder);
+  if (hasLibrary) scanFolder(folder);
+
+  // Restore the last saved/opened source automatically. If it is no longer
+  // available, fall back to the first script in the Liveprog library.
+  const std::filesystem::path lastProject = loadLastProject();
+  std::error_code ec;
+  if (!lastProject.empty() && std::filesystem::is_regular_file(lastProject, ec) && !ec)
   {
-    scanFolder(folder);
-    if (!m_scripts.empty()) openScript(0);
+    int index = -1;
+    for (int i = 0; i < static_cast<int>(m_scripts.size()); ++i)
+      if (m_scripts[i].path == lastProject) { index = i; break; }
+    if (index < 0)
+    {
+      ScriptEntry entry;
+      entry.path = lastProject;
+      entry.name = lastProject.stem().string();
+      readMetadata(lastProject, entry);
+      m_scripts.push_back(std::move(entry));
+      index = static_cast<int>(m_scripts.size()) - 1;
+    }
+    openScript(index);
   }
-  else
+  else if (!m_scripts.empty())
+  {
+    openScript(0);
+  }
+  else if (!hasLibrary)
   {
     setStatus("No Liveprog folder found - use File > Open Folder", true);
   }
@@ -603,6 +655,7 @@ void App::openScript(int index)
   tab->editor = createEditor(tab->language);
   tab->title = entry.title;
   tab->path = entry.path;
+  saveLastProject(tab->path);
   tab->loadedText = readFile(entry.path);
   tab->editor->SetText(tab->loadedText);
   tab->editor->SetErrorMarkers({});
@@ -791,6 +844,7 @@ void App::saveScript(bool saveAs)
   }
   if (saved != text) tab->editor->SetText(saved);
   tab->path = path;
+  saveLastProject(tab->path);
   tab->loadedText = saved;
   tab->dirty = false;
   syncLibraryEntry(path, tab->title);
@@ -1063,6 +1117,8 @@ void App::setStatus(const std::string &message, bool error)
 
 void App::shutdown()
 {
+  if (const ScriptTab *tab = activeTab(); tab && !tab->path.empty())
+    saveLastProject(tab->path);
   m_audio.setChain({});
   m_audio.stop();
   m_tabs.clear();
