@@ -74,14 +74,40 @@ fs::path findVcvars()
   return {};
 }
 
+std::string toUtf8(const std::wstring &wide)
+{
+  if (wide.empty()) return {};
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  if (bytes <= 1) return {};
+  std::string result(static_cast<size_t>(bytes), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, result.data(), bytes, nullptr, nullptr);
+  result.resize(static_cast<size_t>(bytes - 1));
+  return result;
+}
+
 bool runBuild(const fs::path &vcvars, const fs::path &source, const fs::path &dll,
               const fs::path &sdk, const fs::path &sourceDirectory,
-              const fs::path &log, std::string &error)
+              const fs::path &batchFile, const fs::path &log, std::string &error)
 {
-  std::wstring script = L"call " + quote(vcvars) + L" >nul && cl.exe /nologo /std:c++17 /EHsc /O2 /LD /MT /I" +
-                       quote(sdk) + L" /I" + quote(sourceDirectory) + L" " + quote(source) + L" /link /OUT:" + quote(dll) +
-                       L" > " + quote(log) + L" 2>&1";
-  std::wstring commandLine = L"cmd.exe /d /s /c \"\"" + script + L"\"";
+  // Use a batch file instead of nesting a long cl.exe command in cmd /c quotes.
+  // This also captures vcvars failures, which were previously swallowed.
+  std::string batch = "@echo off\r\nchcp 65001 >nul\r\ncall " + toUtf8(quote(vcvars)) +
+      " > " + toUtf8(quote(log)) + " 2>&1\r\n"
+      "if errorlevel 1 exit /b 101\r\ncl.exe /nologo /std:c++17 /EHsc /O2 /LD /MT /I" +
+      toUtf8(quote(sdk)) + " /I" + toUtf8(quote(sourceDirectory)) + " " +
+      toUtf8(quote(source)) + " /link /OUT:" + toUtf8(quote(dll)) +
+      " >> " + toUtf8(quote(log)) + " 2>&1\r\nexit /b %errorlevel%\r\n";
+  {
+    std::ofstream out(batchFile, std::ios::binary | std::ios::trunc);
+    if (!out)
+    {
+      error = "Could not write MSVC build script: " + batchFile.string();
+      return false;
+    }
+    out.write(batch.data(), static_cast<std::streamsize>(batch.size()));
+  }
+
+  std::wstring commandLine = L"cmd.exe /d /c call " + quote(batchFile);
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESHOWWINDOW;
@@ -109,11 +135,17 @@ bool runBuild(const fs::path &vcvars, const fs::path &source, const fs::path &dl
   std::ifstream in(log, std::ios::binary);
   std::ostringstream contents;
   contents << in.rdbuf();
-  const std::string output = contents.str();
+  std::string output = contents.str();
+  constexpr size_t kMaxDiagnosticBytes = 64 * 1024;
+  if (output.size() > kMaxDiagnosticBytes)
+    output = output.substr(output.size() - kMaxDiagnosticBytes);
   if (timedOut || wait != WAIT_OBJECT_0 || exitCode != 0 || !fs::exists(dll))
   {
     if (timedOut) error = "C++ build timed out after 120 seconds";
-    else error = output.empty() ? "MSVC failed to compile the C++ DSP" : output;
+    else if (output.empty())
+      error = "MSVC build failed with exit code " + std::to_string(exitCode) +
+              ", but the compiler log was empty";
+    else error = output;
     return false;
   }
   return true;
@@ -166,6 +198,7 @@ std::shared_ptr<NativeDspProgram> NativeDspProgram::buildAndLoad(
   const fs::path cpp = buildDir / L"NativeDspSource.cpp";
   const fs::path dll = buildDir / (L"LiveProgDsp_" + std::to_wstring(id) + L".dll");
   const fs::path log = buildDir / L"build.log";
+  const fs::path batchFile = buildDir / L"build_cpp.cmd";
   {
     std::ofstream out(cpp, std::ios::binary | std::ios::trunc);
     if (!out)
@@ -176,10 +209,9 @@ std::shared_ptr<NativeDspProgram> NativeDspProgram::buildAndLoad(
     }
     out.write(source.data(), static_cast<std::streamsize>(source.size()));
   }
-  if (!runBuild(vcvars, cpp, dll, sdkDirectory, sourceDirectory, log, error))
+  if (!runBuild(vcvars, cpp, dll, sdkDirectory, sourceDirectory, batchFile, log, error))
   {
-    // Keep the compiler output in the UI error; the build directory is cleaned.
-    fs::remove_all(buildDir, ec);
+    error += "\nBuild log retained at: " + log.string();
     return nullptr;
   }
 
