@@ -1,0 +1,4 @@
+// Application resources: the embedded exe/shortcut/window icon.
+#include "resource.h"
+
+IDI_APPICON ICON "app.ico"
